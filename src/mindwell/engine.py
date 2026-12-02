@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .config import DEFAULT_CONFIG, index_path, load_config
-from .fsio import io_path
+from .fsio import file_signature, io_path
 from .guidance import ollama_unreachable_guidance
 
 
@@ -185,7 +185,7 @@ def note_paths(vault: Path, excluded: set[str]):
                     yield directory / entry.name
 
 
-def build(vault: Path, rebuild: bool = False) -> dict:
+def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> dict:
     config, con = load_config(vault), connect(vault)
     try:
         index_model = ("lexical" if config["retrieval_provider"] == "lexical"
@@ -197,6 +197,8 @@ def build(vault: Path, rebuild: bool = False) -> dict:
         # Publish a complete scan in one transaction. WAL readers can continue
         # to use the previous snapshot if a read or embedding batch fails.
         con.execute("BEGIN IMMEDIATE")
+        if "signature" not in {r[1] for r in con.execute("PRAGMA table_info(meta)")}:
+            con.execute("ALTER TABLE meta ADD COLUMN signature TEXT")
         con.execute("CREATE TABLE IF NOT EXISTS index_settings(name TEXT PRIMARY KEY, value TEXT)")
         previous = con.execute("SELECT value FROM index_settings WHERE name='chunk_layout'").fetchone()
         if previous != (layout,):
@@ -204,21 +206,29 @@ def build(vault: Path, rebuild: bool = False) -> dict:
             con.execute("INSERT OR REPLACE INTO index_settings VALUES ('chunk_layout', ?)", (layout,))
         if rebuild:
             con.execute("DELETE FROM fts"); con.execute("DELETE FROM chunks"); con.execute("DELETE FROM meta")
-        known = {p: (sha, model) for p, sha, model in con.execute("SELECT path,sha256,model FROM meta")}
+        known = {p: (sha, model, sig) for p, sha, model, sig in con.execute("SELECT path,sha256,model,signature FROM meta")}
         seen, changed, chunk_count = set(), 0, 0
         for path in note_paths(vault, set(config["exclude_dirs"])):
             rel = path.relative_to(vault).as_posix()
             seen.add(rel)
-            text = io_path(path).read_text(encoding="utf-8", errors="replace")
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            meta, _ = frontmatter(text)
-            source_class, authority = classify(rel, meta, config)
-            if known.get(rel) == (digest, index_model):
+            local = io_path(path)
+            signature = file_signature(local)
+            previous = known.get(rel)
+            source_class, authority = classify(rel, {}, config)
+            if not verify_content and signature and previous and previous[1:] == (index_model, signature):
+                digest = previous[0]
+            else:
+                text = local.read_text(encoding="utf-8", errors="replace")
+                digest = hashlib.sha256(text.encode()).hexdigest()
+            if previous and previous[:2] == (digest, index_model):
+                if signature != previous[2]:
+                    con.execute("UPDATE meta SET signature=? WHERE path=?", (signature, rel))
                 # Path policy can change without a note or embedding changing.
                 con.execute("UPDATE chunks SET source_class=?, authority=? WHERE path=? "
                             "AND (source_class!=? OR authority!=?)",
                             (source_class, authority, rel, source_class, authority))
                 continue
+            meta, _ = frontmatter(text)
             note_chunks = chunks_for(vault, path, text, config)
             vectors = [None] * len(note_chunks)
             if config["retrieval_provider"] == "ollama":
@@ -241,7 +251,8 @@ def build(vault: Path, rebuild: bool = False) -> dict:
                              source_class, meta.get("status", ""), meta.get("updated", ""), authority,
                              dim, blob))
                 con.execute("INSERT INTO fts VALUES (?,?,?,?)", (chunk.id, rel, chunk.heading, chunk.text))
-            con.execute("INSERT OR REPLACE INTO meta VALUES (?,?,?)", (rel, digest, index_model))
+            con.execute("INSERT OR REPLACE INTO meta(path,sha256,model,signature) VALUES (?,?,?,?)",
+                        (rel, digest, index_model, signature))
             changed += 1
             chunk_count += len(note_chunks)
         for rel in set(known) - seen:
@@ -363,7 +374,7 @@ def assemble_context(selected: list[tuple], query: str, budget_chars: int) -> tu
 
 def retrieve(vault: Path, query: str, mode: str = "standard",
              refresh: bool = True, folder: str | None = None) -> dict:
-    # Keep ordinary searches current. The incremental build hashes each note, so
+    # Keep ordinary searches current. The incremental build checks file identities, so
     # unchanged vaults are inexpensive while new and edited notes are available
     # immediately without asking the user to remember a separate index command.
     ollama_error = None

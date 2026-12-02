@@ -28,6 +28,7 @@ def main() -> int:
     backups = commands.add_parser("backups", help="list this vault's pre-upgrade backups, newest first"); backups.add_argument("vault", type=Path)
     restore = commands.add_parser("restore", help="restore vault files from a pre-upgrade backup (preview unless --yes)"); restore.add_argument("vault", type=Path); restore.add_argument("--backup", help="backup stamp to restore from (default: most recent)"); restore.add_argument("--yes", action="store_true", help="actually write; without it this is a preview")
     index = commands.add_parser("index"); index.add_argument("vault", type=Path); index.add_argument("--rebuild", action="store_true")
+    index.add_argument("--verify-content", action="store_true", help="read and hash every note, including unchanged files")
     query = commands.add_parser("retrieve"); query.add_argument("vault", type=Path); query.add_argument("query"); query.add_argument("--mode", choices=("quick", "standard", "deep"), default="standard"); query.add_argument("--explain", action="store_true"); query.add_argument("--no-refresh", action="store_true")
     query.add_argument("--folder", help="limit candidate sources to this vault-relative folder")
     bench = commands.add_parser("benchmark"); bench.add_argument("vault", type=Path); bench.add_argument("questions", type=Path); bench.add_argument("--mode", choices=("quick", "standard", "deep"), default="standard")
@@ -69,7 +70,7 @@ def main() -> int:
             return 1
     elif args.command == "index":
         try:
-            print(json.dumps(build(args.vault, args.rebuild), indent=2))
+            print(json.dumps(build(args.vault, args.rebuild, verify_content=args.verify_content), indent=2))
         except OllamaUnavailable as exc:
             guidance = ollama_unreachable_guidance(args.vault, exc.url)
             print(json.dumps({

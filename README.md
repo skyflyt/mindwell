@@ -491,7 +491,7 @@ mindwell update PATH [--source DIR] [--dry-run]
 mindwell upgrade PATH [--agent-name NAME] [--no-backup] [--dry-run]
 mindwell backups PATH
 mindwell restore PATH [--backup STAMP] [--yes]
-mindwell index PATH [--rebuild]
+mindwell index PATH [--rebuild] [--verify-content]
 mindwell retrieve PATH QUERY [--mode quick|standard|deep] [--folder FOLDER] [--explain] [--no-refresh]
 mindwell automations PATH [--bundle core] [--timezone ZONE] [--force]
 mindwell doctor PATH

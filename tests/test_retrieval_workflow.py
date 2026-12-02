@@ -61,6 +61,34 @@ class RetrievalWorkflowTests(unittest.TestCase):
         self.assertEqual([], engine.retrieve(self.vault, "?!", refresh=False)["results"])
         self.assertEqual(2, len(engine.retrieve(self.vault, "AI", refresh=False)["results"]))
 
+    def test_warm_lookup_and_full_audit(self):
+        paths = [self.note(f"records/n{i}.md", "sunstone") for i in range(600)]
+        engine.build(self.vault)
+        opened = []
+        read = Path.read_text
+        def count(path, *args, **kwargs):
+            if path.suffix == ".md":
+                opened.append(path)
+            return read(path, *args, **kwargs)
+        with patch.object(Path, "read_text", count):
+            engine.retrieve(self.vault, "sunstone")
+            self.assertEqual(0, len(opened))
+            engine.build(self.vault, verify_content=True)
+            self.assertEqual(600, len(opened))
+        original = paths[0].stat()
+        paths[0].write_text("moonrock", encoding="utf-8")
+        os.utime(paths[0], ns=(original.st_atime_ns, original.st_mtime_ns))
+        paths[1].rename(self.vault / "moved.md")
+        paths[2].unlink()
+        self.note("new.md", "moonrock")
+        result = engine.retrieve(self.vault, "moonrock")
+        self.assertEqual({"records/n0.md", "new.md"}, {r["path"] for r in result["results"]})
+        with engine.connect(self.vault) as con:
+            indexed = {row[0] for row in con.execute("SELECT path FROM meta")}
+        con.close()
+        self.assertIn("moved.md", indexed)
+        self.assertFalse({"records/n1.md", "records/n2.md"} & indexed)
+
     def test_chunks_bound_overlap_and_preserve_section_evidence(self):
         path = self.vault / "example.md"
         settings = dict(DEFAULT_CONFIG, chunk_target_chars=20, chunk_max_chars=25, chunk_overlap_chars=5)
