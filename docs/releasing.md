@@ -5,6 +5,10 @@ channel and should not be presented as stable.
 
 ## Release checklist
 
+From 0.4.6 onward, each new backup stores a SHA-256 manifest. Restore checks the
+entire file list and its contents before writing. Older backups remain available
+and previews and restores identify them as `legacy_unverified`.
+
 1. Confirm `pyproject.toml` and `mindwell.__version__` match.
 2. Run the complete test suite and a clean, non-editable package installation.
 3. Review migration notes and update the setup contract when behavior changes.
