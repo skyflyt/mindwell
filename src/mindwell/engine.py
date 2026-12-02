@@ -272,7 +272,7 @@ def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> d
 def intent(query: str) -> set[str]:
     low, out = query.lower(), set()
     if any(x in low for x in ("current", "now", "planned", "who is", "when is")): out.add("current")
-    if any(x in low for x in ("completed", "historical", "previously", "past")): out.add("historical")
+    if any(x in low for x in ("completed", "historical", "previously", "past", "retired", "former")): out.add("historical")
     if any(x in low for x in ("rule", "must", "should", "after", "where do")): out.add("procedure")
     return out
 
@@ -469,7 +469,12 @@ def _retrieve(con, vault, query, mode, folder, refresh_status, refresh_stats, ol
         if "current" in query_intent and row[4] in {"current", "project", "people"}: adjust += .005
         if "current" in query_intent and row[4] == "core": adjust += .001
         if "current" in query_intent and row[4] == "historical": adjust -= .008
-        if "historical" in query_intent and row[4] == "historical": adjust += .006
+        if "historical" in query_intent and (row[4] == "historical" or row[5] in {"completed", "archived"}):
+            adjust += .006
+        # A list of links can match an ID exactly while omitting the fact that
+        # the surrounding note explains. Prefer its substantive passage.
+        if row[1].casefold() in {"sources", "references"} and "[[" in row[2]:
+            adjust -= .004
         if "procedure" in query_intent and row[4] == "core": adjust += .008
         ranked.append((base + adjust, cid, row))
     ranked.sort(reverse=True)

@@ -131,6 +131,13 @@ class RetrievalWorkflowTests(unittest.TestCase):
         self.assertTrue(engine.retrieve(self.vault, "violet", refresh=False)["results"])
 
     def test_benchmark_refreshes_once_and_handles_an_empty_question_set(self):
+        self.note("check.md", "The shuttle departs Monday.")
+        wrong = self.root / "negative.json"
+        wrong.write_text(json.dumps({"questions": [{"id": "wrong-day", "q": "shuttle departs",
+                         "expected_sources": ["check.md"], "required_evidence": ["Sunday"]}]}))
+        report = benchmark.run(self.vault, wrong)
+        self.assertEqual(["wrong-day"], report["regressions"])
+        self.assertEqual(1, report["results"][0]["rank"])
         self.note("a.md", "opal")
         questions = self.root / "questions.json"
         item = {"id": "sample", "q": "opal", "expected_sources": ["a.md"]}

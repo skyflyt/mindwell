@@ -1,0 +1,88 @@
+{
+  "questions": [
+    {
+      "id": "cold-chain-id",
+      "q": "MV-732",
+      "expected_sources": [
+        "wiki/now.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "sensor MV-732"
+      ]
+    },
+    {
+      "id": "transfer-signer",
+      "q": "Who signs the current Driftwood sample transfer?",
+      "expected_sources": [
+        "wiki/now.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Rue Vale"
+      ]
+    },
+    {
+      "id": "target-temperature",
+      "q": "What is the current freezer setting at Driftwood?",
+      "expected_sources": [
+        "wiki/now.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "minus eighteen degrees"
+      ]
+    },
+    {
+      "id": "retired-temperature",
+      "q": "What temperature did the retired freezer use?",
+      "expected_sources": [
+        "archive/freezer.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "minus twelve degrees"
+      ]
+    },
+    {
+      "id": "former-signer",
+      "q": "Who signed the historical sample transfer?",
+      "expected_sources": [
+        "archive/freezer.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Tess Birch"
+      ]
+    },
+    {
+      "id": "ramp-east",
+      "q": "JZ-471",
+      "expected_sources": [
+        "paths/r_2/route.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "eastern ramp"
+      ],
+      "folder": "paths/r_2"
+    },
+    {
+      "id": "ramp-west",
+      "q": "Where does the amber crate arrive on Saturday?",
+      "expected_sources": [
+        "paths/rx2/route.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "western ramp"
+      ],
+      "folder": "paths/rx2"
+    },
+    {
+      "id": "missing-permit",
+      "q": "VEXLORIUM",
+      "expected_sources": []
+    }
+  ]
+}

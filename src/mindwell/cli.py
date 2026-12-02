@@ -32,6 +32,7 @@ def main() -> int:
     query = commands.add_parser("retrieve"); query.add_argument("vault", type=Path); query.add_argument("query"); query.add_argument("--mode", choices=("quick", "standard", "deep"), default="standard"); query.add_argument("--explain", action="store_true"); query.add_argument("--no-refresh", action="store_true")
     query.add_argument("--folder", help="limit candidate sources to this vault-relative folder")
     bench = commands.add_parser("benchmark"); bench.add_argument("vault", type=Path); bench.add_argument("questions", type=Path); bench.add_argument("--mode", choices=("quick", "standard", "deep"), default="standard")
+    bench.add_argument("--check", action="store_true", help="fail on a per-question rank or evidence regression")
     contradictions = commands.add_parser("contradictions"); contradictions.add_argument("vault", type=Path)
     doctor = commands.add_parser("doctor"); doctor.add_argument("vault", type=Path)
     configure = commands.add_parser("configure"); configure.add_argument("vault", type=Path); configure.add_argument("--provider", choices=("lexical", "ollama"), required=True)
@@ -92,7 +93,10 @@ def main() -> int:
                 output["guidance"] = result["guidance"]
         print(json.dumps(output, indent=2))
     elif args.command == "benchmark":
-        print(json.dumps(run_benchmark(args.vault, args.questions, args.mode), indent=2))
+        report = run_benchmark(args.vault, args.questions, args.mode)
+        print(json.dumps(report, indent=2))
+        if args.check and (report["regressions"] or report["warnings"]):
+            return 1
     elif args.command == "contradictions":
         print(compile_registry(args.vault))
     elif args.command == "doctor":
