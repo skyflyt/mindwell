@@ -3,6 +3,7 @@
 Run with the Python interpreter from a fresh environment containing the built wheel.
 This script never registers schedules, contacts a model, or accesses a real vault.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -13,6 +14,10 @@ import tempfile
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--upgrade-from-python', type=Path,
+                        help='initialize a second vault with a previous installed release')
+    args = parser.parse_args()
     checks = []
     with tempfile.TemporaryDirectory(prefix='mindwell-release-smoke-') as tmp:
         root = Path(tmp)
@@ -21,8 +26,8 @@ def main():
         # An ambient user's index/backup override must never escape this fixture.
         for key in ('MINDWELL_INDEX', 'LOBY_INDEX', 'MINDWELL_BACKUPS', 'PYTHONPATH'):
             env.pop(key, None)
-        def cli(*args):
-            result = subprocess.run([sys.executable, '-m', 'mindwell', *map(str, args)],
+        def cli(*args, python=sys.executable):
+            result = subprocess.run([python, '-m', 'mindwell', *map(str, args)],
                                     cwd=root, env=env, capture_output=True, text=True, timeout=60)
             if result.returncode:
                 raise RuntimeError(result.stdout + result.stderr)
@@ -64,6 +69,21 @@ def main():
         assert (vault / 'MEMORY.md').read_text(encoding='utf-8') == old
         assert (vault / 'AGENTS.md').read_text(encoding='utf-8') == custom
         checks.append('upgrade preserves customization; backup preview and restore work')
+        if args.upgrade_from_python:
+            previous = root / 'previous'
+            cli('init', previous, python=args.upgrade_from_python)
+            contract = previous / 'AGENTS.md'
+            contract.write_bytes(custom.encode())
+            for folder in ('a_b', 'axb'):
+                group = previous / folder
+                group.mkdir()
+                (group / 'record.md').write_text('The observatory catalog entry is QX-847.', encoding='utf-8')
+            cli('index', previous, python=args.upgrade_from_python)
+            cli('upgrade', previous)
+            scoped = cli('retrieve', previous, 'QX-847', '--folder', 'a_b', '--explain')
+            assert [r['path'] for r in scoped['results']] == ['a_b/record.md']
+            assert contract.read_bytes() == custom.encode()
+            checks.append('previous release vault and index upgraded with customization and folder scope intact')
     print(json.dumps({'ok': True, 'checks': checks}, indent=2))
 
 
