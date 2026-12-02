@@ -1,4 +1,5 @@
 import shlex
+import os
 import shutil
 import subprocess
 import tempfile
@@ -18,7 +19,7 @@ class SyncExampleTests(unittest.TestCase):
             root = Path(tmp)
             def git(*args):
                 return subprocess.run(["git", "-C", tmp, *args], check=True,
-                                      capture_output=True, text=True).stdout.strip()
+                                      env=dict(os.environ), capture_output=True, text=True).stdout.strip()
             git("init")
             git("config", "user.name", "Example Contributor")
             git("config", "user.email", "security@example.com")

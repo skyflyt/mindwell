@@ -401,6 +401,14 @@ Example:
 mindwell retrieve "<VAULT_PATH>" "What are the current project risks?" --mode standard --explain
 ```
 
+Use `--folder projects/active` to search one folder and its descendants.
+The folder limit applies before Mindwell selects the top matches.
+Search accepts short identifiers and words such as `AI` and `café`.
+
+Readers see a complete index snapshot throughout a refresh. If a rebuild
+stops midway, the previous snapshot remains available. The first refresh of
+an older index regenerates chunks to record section boundaries and chunk sizes.
+
 ### Where the index lives
 
 The SQLite search index lives outside the vault, under the current user's cache
@@ -484,7 +492,7 @@ mindwell upgrade PATH [--agent-name NAME] [--no-backup] [--dry-run]
 mindwell backups PATH
 mindwell restore PATH [--backup STAMP] [--yes]
 mindwell index PATH [--rebuild]
-mindwell retrieve PATH QUERY [--mode quick|standard|deep] [--explain] [--no-refresh]
+mindwell retrieve PATH QUERY [--mode quick|standard|deep] [--folder FOLDER] [--explain] [--no-refresh]
 mindwell automations PATH [--bundle core] [--timezone ZONE] [--force]
 mindwell doctor PATH
 mindwell configure PATH --provider lexical|ollama

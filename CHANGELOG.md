@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Limit retrieval to a folder with `--folder`. Lexical search also accepts
+  short identifiers and Unicode words.
+- Publish index refreshes atomically. A failed rebuild leaves the last completed
+  index available. Changed chunk sizes take effect on the next refresh.
+- Refresh once per benchmark and report index time separately from query time.
+- Include a missing automation plan in upgrade previews and propagate failed
+  index or health checks through the update command.
+
 ## 0.4.5 — 2026-11-14
 
 ### Retrieval

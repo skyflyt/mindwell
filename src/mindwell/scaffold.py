@@ -447,10 +447,10 @@ def upgrade_vault(vault: Path, agent_name: str | None = None,
 
     # plan.json is stateful (registration_status, scheduler task IDs), so it is
     # never reconciled - but a core-bundle vault that lost it gets it back.
-    if (bundle != "none" and not dry_run
-            and not (vault / "automations" / "plan.json").exists()):
-        write_automation_plan(vault, bundle, force=False,
-                              scaffold_hashes=scaffold_hashes)
+    if bundle != "none" and not (vault / "automations" / "plan.json").exists():
+        if not dry_run:
+            write_automation_plan(vault, bundle, force=False,
+                                  scaffold_hashes=scaffold_hashes)
         buckets["created"].append("automations/plan.json")
 
     if not dry_run:
@@ -470,7 +470,7 @@ def upgrade_vault(vault: Path, agent_name: str | None = None,
 
     changed = bool(buckets["created"] or buckets["updated"] or from_version != __version__)
     return {
-        "ok": True,
+        "ok": dry_run or (index_result["ok"] and doctor_result["ready"]),
         "vault": str(vault),
         "dry_run": dry_run,
         "from_version": from_version,
