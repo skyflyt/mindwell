@@ -8,6 +8,7 @@ import re
 import sqlite3
 import stat
 import urllib.request
+from bisect import bisect_left
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -46,6 +47,7 @@ class Chunk:
     heading: str
     body: str
     prefix: str
+    start_line: int
 
     @property
     def text(self):
@@ -60,6 +62,9 @@ def connect(vault: Path) -> sqlite3.Connection:
         id TEXT PRIMARY KEY,path TEXT,ordinal INTEGER,heading TEXT,body TEXT,prefix TEXT,
         source_class TEXT,status TEXT,updated TEXT,authority INTEGER,dim INTEGER,vec BLOB)""")
     con.execute("CREATE INDEX IF NOT EXISTS chunk_path ON chunks(path)")
+    con.execute("CREATE TABLE IF NOT EXISTS chunk_locations(id TEXT PRIMARY KEY, start_line INTEGER)")
+    con.execute("CREATE TRIGGER IF NOT EXISTS remove_chunk_location AFTER DELETE ON chunks "
+                "BEGIN DELETE FROM chunk_locations WHERE id=old.id; END")
     con.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
         id UNINDEXED,path UNINDEXED,heading,text,tokenize='porter unicode61')""")
     return con
@@ -110,22 +115,17 @@ def chunks_for(vault: Path, path: Path, text: str, config: dict) -> list[Chunk]:
     target, maximum, overlap = (config["chunk_target_chars"],
                                 config["chunk_max_chars"],
                                 config["chunk_overlap_chars"])
-    parts = [part.strip() for part in re.split(r"\n\s*\n", body) if part.strip()]
     if not (0 <= overlap < maximum and 0 < target <= maximum):
         raise ValueError("chunk sizes require 0 <= overlap < maximum and 0 < target <= maximum")
     result = []
-    sections = []
-    heading, paragraphs = title, []
-    for part in parts:
-        match = re.match(r"^#{1,6}\s+(.+)", part)
-        if match:
-            if paragraphs:
-                sections.append((heading, paragraphs))
-            heading, paragraphs = match.group(1).strip(), []
-        paragraphs.append(part)
-    sections.append((heading, paragraphs))
-    for heading, paragraphs in sections:
-        section = "\n\n".join(paragraphs)
+    headings = [(m.start(), m.group(1).strip()) for m in re.finditer(r"^#{1,6}[ \t]+(.+)$", body, re.M)]
+    sections = [(0, title), *headings, (len(body), "")]
+    body_offset = len(text) - len(body)
+    newlines = [m.start() for m in re.finditer("\n", text)]
+    for (offset, heading), (stop, _) in zip(sections, sections[1:]):
+        raw = body[offset:stop]
+        section = raw.strip()
+        offset += len(raw) - len(raw.lstrip())
         start = 0
         while start < len(section):
             end = min(start + maximum, len(section))
@@ -137,7 +137,8 @@ def chunks_for(vault: Path, path: Path, text: str, config: dict) -> list[Chunk]:
             ordinal = len(result)
             prefix = f"Vault note: {rel}. Title: {title}. Section: {heading}."
             cid = hashlib.sha256(f"{rel}\0{ordinal}\0{combined}".encode()).hexdigest()[:24]
-            result.append(Chunk(cid, rel, ordinal, heading, combined, prefix))
+            first_line = 1 + bisect_left(newlines, body_offset + offset + start)
+            result.append(Chunk(cid, rel, ordinal, heading, combined, prefix, first_line))
             if end == len(section):
                 break
             start = end - overlap
@@ -192,7 +193,7 @@ def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> d
                        else f"ollama:{config['embedding_model']}")
         # Old caches must be re-chunked once. Future setting changes likewise
         # invalidate unchanged text without requiring a manual rebuild.
-        layout = json.dumps([2, config["chunk_target_chars"], config["chunk_max_chars"],
+        layout = json.dumps([3, config["chunk_target_chars"], config["chunk_max_chars"],
                              config["chunk_overlap_chars"]])
         # Publish a complete scan in one transaction. WAL readers can continue
         # to use the previous snapshot if a read or embedding batch fails.
@@ -251,6 +252,7 @@ def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> d
                              source_class, meta.get("status", ""), meta.get("updated", ""), authority,
                              dim, blob))
                 con.execute("INSERT INTO fts VALUES (?,?,?,?)", (chunk.id, rel, chunk.heading, chunk.text))
+                con.execute("INSERT INTO chunk_locations VALUES (?,?)", (chunk.id, chunk.start_line))
             con.execute("INSERT OR REPLACE INTO meta(path,sha256,model,signature) VALUES (?,?,?,?)",
                         (rel, digest, index_model, signature))
             changed += 1
@@ -302,10 +304,10 @@ def evidence_units(text: str) -> list[str]:
     return units
 
 
-def compact_evidence(text: str, query: str, budget_chars: int) -> str:
+def _evidence_offsets(text: str, query: str, budget_chars: int) -> list[tuple[int, int]]:
     """Select query-bearing evidence from one chunk inside a hard budget."""
     if len(text) <= budget_chars:
-        return text.strip()
+        return [(len(text) - len(text.lstrip()), len(text.rstrip()))] if text.strip() else []
     terms = {token.lower() for token in re.findall(r"[A-Za-z0-9_.-]{3,}", query)
              if token.lower() not in EVIDENCE_STOPWORDS}
     low_query = query.lower()
@@ -336,8 +338,23 @@ def compact_evidence(text: str, query: str, budget_chars: int) -> str:
             used = budget_chars
         if used >= budget_chars * .88:
             break
-    selected.sort()
-    return "\n\n".join(units[index] for index in selected)[:budget_chars].rstrip()
+    selected = set(selected)
+    spans = []
+    cursor = used = 0
+    for index, unit in enumerate(units):
+        start = text.index(unit, cursor)
+        cursor = start + len(unit)
+        if index in selected:
+            remaining = budget_chars - used - (2 if spans else 0)
+            excerpt = unit[:remaining].rstrip() if remaining > 0 else ""
+            if excerpt:
+                used += len(excerpt) + (2 if spans else 0)
+                spans.append((start, start + len(excerpt)))
+    return spans
+
+
+def compact_evidence(text: str, query: str, budget_chars: int) -> str:
+    return "\n\n".join(text[a:b] for a, b in _evidence_offsets(text, query, budget_chars))
 
 
 def assemble_context(selected: list[tuple], query: str, budget_chars: int) -> tuple[str, list[dict]]:
@@ -359,15 +376,21 @@ def assemble_context(selected: list[tuple], query: str, budget_chars: int) -> tu
     per_source = max(220, text_budget // len(selected))
     blocks, manifest = [], []
     for (score, cid, row), header in zip(selected, headers):
-        evidence = compact_evidence(row[2], query, per_source)
         remaining = budget_chars - sum(len(item) for item in blocks) - 2 * len(blocks)
         if remaining <= len(header):
             break
-        block = (header + evidence)[:remaining]
+        text = row[2]
+        spans = _evidence_offsets(text, query, min(per_source, remaining - len(header)))
+        block = header + "\n\n".join(text[a:b] for a, b in spans)
+        excerpts = []
+        for a, b in spans:
+            first = row[8] + text.count("\n", 0, a) if len(row) > 8 and row[8] is not None else None
+            excerpts.append({"text": text[a:b], "start_line": first,
+                             "end_line": first + text.count("\n", a, b) if first is not None else None})
         blocks.append(block)
         manifest.append({"path": row[0], "chunk_id": cid, "score": round(score, 6),
                          "source_class": row[4], "authority": row[7], "chars": len(block),
-                         "heading": row[1], "prefix": row[3],
+                         "heading": row[1], "prefix": row[3], "excerpts": excerpts,
                          "status": row[5], "updated": row[6]})
     return "\n\n".join(blocks), manifest
 
@@ -438,8 +461,8 @@ def _retrieve(con, vault, query, mode, folder, refresh_status, refresh_stats, ol
     candidates = ()
     if scores:
         candidates = con.execute(
-            "SELECT id,path,heading,body,prefix,source_class,status,updated,authority "
-            f"FROM chunks WHERE id IN ({placeholders})", tuple(scores))
+            "SELECT id,path,heading,body,prefix,source_class,status,updated,authority,start_line "
+            f"FROM chunks LEFT JOIN chunk_locations USING(id) WHERE id IN ({placeholders})", tuple(scores))
     for cid, *row in candidates:
         base = scores[cid]
         adjust = row[7] * .00035
