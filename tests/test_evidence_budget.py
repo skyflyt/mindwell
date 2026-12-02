@@ -1,7 +1,9 @@
 """Fictional passage-coverage fixtures; no answer-model accuracy claims."""
 import unittest
 
-from mindwell.engine import assemble_context
+from pathlib import Path
+from mindwell.config import DEFAULT_CONFIG
+from mindwell.engine import assemble_context, chunks_for
 
 
 class EvidenceBudgetTests(unittest.TestCase):
@@ -41,3 +43,20 @@ class EvidenceBudgetTests(unittest.TestCase):
 
     def test_empty_selection(self):
         self.assertEqual(("", []), assemble_context([], "Any evidence?", 2500))
+
+    def test_disjoint_excerpts_and_repeated_headings_point_to_original_lines(self):
+        note = ("---\nstatus: current\n---\n\n# Log\nFirst section.\n\n# Log\n\n"
+                "Amber shuttle opens Monday.\n\n\n" + "Routine. " * 64 +
+                "\n\nAmber shuttle closes Friday.\n")
+        chunk = chunks_for(Path("."), Path("record.md"), note, DEFAULT_CONFIG)[-1]
+        row = ("record.md", chunk.heading, chunk.body, chunk.prefix, "source", "", "", 2, chunk.start_line)
+        for budget in (135, 76):
+            context, manifest = assemble_context([(1, chunk.id, row)], "Amber shuttle", budget)
+            spans = manifest[0]["excerpts"]
+            self.assertTrue(spans)
+            lines = note.splitlines()
+            for e in spans:
+                self.assertIn(e["text"], "\n".join(lines[e["start_line"]-1:e["end_line"]]))
+                self.assertIn(e["text"], context)
+            if budget == 135:
+                self.assertTrue({10, 15}.issubset({e["start_line"] for e in spans}))

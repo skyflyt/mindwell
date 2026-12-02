@@ -5,6 +5,17 @@ channel and should not be presented as stable.
 
 ## Release checklist
 
+From 0.4.6 onward, each new backup stores a SHA-256 manifest. Restore checks the
+entire file list and its contents before writing. Older backups remain available
+and previews and restores identify them as `legacy_unverified`.
+
+The PR suite runs the fictional retrieval questions in `examples/questions.json`.
+Each case checks the expected rank and, where specified, the text actually shown
+from the expected source. Use that set for ranking changes. The independent
+`examples/held-out.json` corpus is for final validation. Keep both sets' expected
+ranks and evidence fixed when comparing a change. Run either set with
+`mindwell benchmark VAULT QUESTIONS --check` to see the failing question IDs.
+
 1. Confirm `pyproject.toml` and `mindwell.__version__` match.
 2. Run the complete test suite and a clean, non-editable package installation.
 3. Review migration notes and update the setup contract when behavior changes.

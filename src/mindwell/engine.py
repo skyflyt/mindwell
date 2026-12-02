@@ -8,12 +8,14 @@ import re
 import sqlite3
 import stat
 import urllib.request
+from bisect import bisect_left
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .config import DEFAULT_CONFIG, index_path, load_config
-from .fsio import io_path
+from .fsio import file_signature, io_path
+from .uncertainty import attach_callouts, index_callouts
 from .guidance import ollama_unreachable_guidance
 
 
@@ -46,6 +48,7 @@ class Chunk:
     heading: str
     body: str
     prefix: str
+    start_line: int
 
     @property
     def text(self):
@@ -60,6 +63,12 @@ def connect(vault: Path) -> sqlite3.Connection:
         id TEXT PRIMARY KEY,path TEXT,ordinal INTEGER,heading TEXT,body TEXT,prefix TEXT,
         source_class TEXT,status TEXT,updated TEXT,authority INTEGER,dim INTEGER,vec BLOB)""")
     con.execute("CREATE INDEX IF NOT EXISTS chunk_path ON chunks(path)")
+    con.execute("CREATE TABLE IF NOT EXISTS chunk_locations(id TEXT PRIMARY KEY, start_line INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS open_callouts(origin TEXT, line INTEGER, target TEXT, payload TEXT, "
+                "PRIMARY KEY(origin,line,target))")
+    con.execute("CREATE INDEX IF NOT EXISTS callout_target ON open_callouts(target)")
+    con.execute("CREATE TRIGGER IF NOT EXISTS remove_chunk_location AFTER DELETE ON chunks "
+                "BEGIN DELETE FROM chunk_locations WHERE id=old.id; END")
     con.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
         id UNINDEXED,path UNINDEXED,heading,text,tokenize='porter unicode61')""")
     return con
@@ -110,22 +119,17 @@ def chunks_for(vault: Path, path: Path, text: str, config: dict) -> list[Chunk]:
     target, maximum, overlap = (config["chunk_target_chars"],
                                 config["chunk_max_chars"],
                                 config["chunk_overlap_chars"])
-    parts = [part.strip() for part in re.split(r"\n\s*\n", body) if part.strip()]
     if not (0 <= overlap < maximum and 0 < target <= maximum):
         raise ValueError("chunk sizes require 0 <= overlap < maximum and 0 < target <= maximum")
     result = []
-    sections = []
-    heading, paragraphs = title, []
-    for part in parts:
-        match = re.match(r"^#{1,6}\s+(.+)", part)
-        if match:
-            if paragraphs:
-                sections.append((heading, paragraphs))
-            heading, paragraphs = match.group(1).strip(), []
-        paragraphs.append(part)
-    sections.append((heading, paragraphs))
-    for heading, paragraphs in sections:
-        section = "\n\n".join(paragraphs)
+    headings = [(m.start(), m.group(1).strip()) for m in re.finditer(r"^#{1,6}[ \t]+(.+)$", body, re.M)]
+    sections = [(0, title), *headings, (len(body), "")]
+    body_offset = len(text) - len(body)
+    newlines = [m.start() for m in re.finditer("\n", text)]
+    for (offset, heading), (stop, _) in zip(sections, sections[1:]):
+        raw = body[offset:stop]
+        section = raw.strip()
+        offset += len(raw) - len(raw.lstrip())
         start = 0
         while start < len(section):
             end = min(start + maximum, len(section))
@@ -137,7 +141,8 @@ def chunks_for(vault: Path, path: Path, text: str, config: dict) -> list[Chunk]:
             ordinal = len(result)
             prefix = f"Vault note: {rel}. Title: {title}. Section: {heading}."
             cid = hashlib.sha256(f"{rel}\0{ordinal}\0{combined}".encode()).hexdigest()[:24]
-            result.append(Chunk(cid, rel, ordinal, heading, combined, prefix))
+            first_line = 1 + bisect_left(newlines, body_offset + offset + start)
+            result.append(Chunk(cid, rel, ordinal, heading, combined, prefix, first_line))
             if end == len(section):
                 break
             start = end - overlap
@@ -185,40 +190,52 @@ def note_paths(vault: Path, excluded: set[str]):
                     yield directory / entry.name
 
 
-def build(vault: Path, rebuild: bool = False) -> dict:
+def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> dict:
     config, con = load_config(vault), connect(vault)
     try:
         index_model = ("lexical" if config["retrieval_provider"] == "lexical"
                        else f"ollama:{config['embedding_model']}")
         # Old caches must be re-chunked once. Future setting changes likewise
         # invalidate unchanged text without requiring a manual rebuild.
-        layout = json.dumps([2, config["chunk_target_chars"], config["chunk_max_chars"],
+        layout = json.dumps([4, config["chunk_target_chars"], config["chunk_max_chars"],
                              config["chunk_overlap_chars"]])
         # Publish a complete scan in one transaction. WAL readers can continue
         # to use the previous snapshot if a read or embedding batch fails.
         con.execute("BEGIN IMMEDIATE")
+        if "signature" not in {r[1] for r in con.execute("PRAGMA table_info(meta)")}:
+            con.execute("ALTER TABLE meta ADD COLUMN signature TEXT")
         con.execute("CREATE TABLE IF NOT EXISTS index_settings(name TEXT PRIMARY KEY, value TEXT)")
         previous = con.execute("SELECT value FROM index_settings WHERE name='chunk_layout'").fetchone()
         if previous != (layout,):
             rebuild = True
             con.execute("INSERT OR REPLACE INTO index_settings VALUES ('chunk_layout', ?)", (layout,))
         if rebuild:
+            con.execute("DELETE FROM open_callouts")
             con.execute("DELETE FROM fts"); con.execute("DELETE FROM chunks"); con.execute("DELETE FROM meta")
-        known = {p: (sha, model) for p, sha, model in con.execute("SELECT path,sha256,model FROM meta")}
+        known = {p: (sha, model, sig) for p, sha, model, sig in con.execute("SELECT path,sha256,model,signature FROM meta")}
         seen, changed, chunk_count = set(), 0, 0
         for path in note_paths(vault, set(config["exclude_dirs"])):
             rel = path.relative_to(vault).as_posix()
             seen.add(rel)
-            text = io_path(path).read_text(encoding="utf-8", errors="replace")
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            meta, _ = frontmatter(text)
-            source_class, authority = classify(rel, meta, config)
-            if known.get(rel) == (digest, index_model):
+            local = io_path(path)
+            signature = file_signature(local)
+            previous = known.get(rel)
+            source_class, authority = classify(rel, {}, config)
+            if not verify_content and signature and previous and previous[1:] == (index_model, signature):
+                digest = previous[0]
+            else:
+                text = local.read_text(encoding="utf-8", errors="replace")
+                digest = hashlib.sha256(text.encode()).hexdigest()
+            if previous and previous[:2] == (digest, index_model):
+                if signature != previous[2]:
+                    con.execute("UPDATE meta SET signature=? WHERE path=?", (signature, rel))
                 # Path policy can change without a note or embedding changing.
                 con.execute("UPDATE chunks SET source_class=?, authority=? WHERE path=? "
                             "AND (source_class!=? OR authority!=?)",
                             (source_class, authority, rel, source_class, authority))
                 continue
+            index_callouts(con, rel, text)
+            meta, _ = frontmatter(text)
             note_chunks = chunks_for(vault, path, text, config)
             vectors = [None] * len(note_chunks)
             if config["retrieval_provider"] == "ollama":
@@ -241,10 +258,13 @@ def build(vault: Path, rebuild: bool = False) -> dict:
                              source_class, meta.get("status", ""), meta.get("updated", ""), authority,
                              dim, blob))
                 con.execute("INSERT INTO fts VALUES (?,?,?,?)", (chunk.id, rel, chunk.heading, chunk.text))
-            con.execute("INSERT OR REPLACE INTO meta VALUES (?,?,?)", (rel, digest, index_model))
+                con.execute("INSERT INTO chunk_locations VALUES (?,?)", (chunk.id, chunk.start_line))
+            con.execute("INSERT OR REPLACE INTO meta(path,sha256,model,signature) VALUES (?,?,?,?)",
+                        (rel, digest, index_model, signature))
             changed += 1
             chunk_count += len(note_chunks)
         for rel in set(known) - seen:
+            con.execute("DELETE FROM open_callouts WHERE origin=?", (rel,))
             con.execute("DELETE FROM fts WHERE path=?", (rel,)); con.execute("DELETE FROM chunks WHERE path=?", (rel,)); con.execute("DELETE FROM meta WHERE path=?", (rel,))
         con.commit()
         result = {"files": con.execute("SELECT count(*) FROM meta").fetchone()[0],
@@ -259,7 +279,7 @@ def build(vault: Path, rebuild: bool = False) -> dict:
 def intent(query: str) -> set[str]:
     low, out = query.lower(), set()
     if any(x in low for x in ("current", "now", "planned", "who is", "when is")): out.add("current")
-    if any(x in low for x in ("completed", "historical", "previously", "past")): out.add("historical")
+    if any(x in low for x in ("completed", "historical", "previously", "past", "retired", "former")): out.add("historical")
     if any(x in low for x in ("rule", "must", "should", "after", "where do")): out.add("procedure")
     return out
 
@@ -291,10 +311,10 @@ def evidence_units(text: str) -> list[str]:
     return units
 
 
-def compact_evidence(text: str, query: str, budget_chars: int) -> str:
+def _evidence_offsets(text: str, query: str, budget_chars: int) -> list[tuple[int, int]]:
     """Select query-bearing evidence from one chunk inside a hard budget."""
     if len(text) <= budget_chars:
-        return text.strip()
+        return [(len(text) - len(text.lstrip()), len(text.rstrip()))] if text.strip() else []
     terms = {token.lower() for token in re.findall(r"[A-Za-z0-9_.-]{3,}", query)
              if token.lower() not in EVIDENCE_STOPWORDS}
     low_query = query.lower()
@@ -325,8 +345,23 @@ def compact_evidence(text: str, query: str, budget_chars: int) -> str:
             used = budget_chars
         if used >= budget_chars * .88:
             break
-    selected.sort()
-    return "\n\n".join(units[index] for index in selected)[:budget_chars].rstrip()
+    selected = set(selected)
+    spans = []
+    cursor = used = 0
+    for index, unit in enumerate(units):
+        start = text.index(unit, cursor)
+        cursor = start + len(unit)
+        if index in selected:
+            remaining = budget_chars - used - (2 if spans else 0)
+            excerpt = unit[:remaining].rstrip() if remaining > 0 else ""
+            if excerpt:
+                used += len(excerpt) + (2 if spans else 0)
+                spans.append((start, start + len(excerpt)))
+    return spans
+
+
+def compact_evidence(text: str, query: str, budget_chars: int) -> str:
+    return "\n\n".join(text[a:b] for a, b in _evidence_offsets(text, query, budget_chars))
 
 
 def assemble_context(selected: list[tuple], query: str, budget_chars: int) -> tuple[str, list[dict]]:
@@ -348,22 +383,28 @@ def assemble_context(selected: list[tuple], query: str, budget_chars: int) -> tu
     per_source = max(220, text_budget // len(selected))
     blocks, manifest = [], []
     for (score, cid, row), header in zip(selected, headers):
-        evidence = compact_evidence(row[2], query, per_source)
         remaining = budget_chars - sum(len(item) for item in blocks) - 2 * len(blocks)
         if remaining <= len(header):
             break
-        block = (header + evidence)[:remaining]
+        text = row[2]
+        spans = _evidence_offsets(text, query, min(per_source, remaining - len(header)))
+        block = header + "\n\n".join(text[a:b] for a, b in spans)
+        excerpts = []
+        for a, b in spans:
+            first = row[8] + text.count("\n", 0, a) if len(row) > 8 and row[8] is not None else None
+            excerpts.append({"text": text[a:b], "start_line": first,
+                             "end_line": first + text.count("\n", a, b) if first is not None else None})
         blocks.append(block)
         manifest.append({"path": row[0], "chunk_id": cid, "score": round(score, 6),
                          "source_class": row[4], "authority": row[7], "chars": len(block),
-                         "heading": row[1], "prefix": row[3],
+                         "heading": row[1], "prefix": row[3], "excerpts": excerpts,
                          "status": row[5], "updated": row[6]})
     return "\n\n".join(blocks), manifest
 
 
 def retrieve(vault: Path, query: str, mode: str = "standard",
              refresh: bool = True, folder: str | None = None) -> dict:
-    # Keep ordinary searches current. The incremental build hashes each note, so
+    # Keep ordinary searches current. The incremental build checks file identities, so
     # unchanged vaults are inexpensive while new and edited notes are available
     # immediately without asking the user to remember a separate index command.
     ollama_error = None
@@ -427,15 +468,20 @@ def _retrieve(con, vault, query, mode, folder, refresh_status, refresh_stats, ol
     candidates = ()
     if scores:
         candidates = con.execute(
-            "SELECT id,path,heading,body,prefix,source_class,status,updated,authority "
-            f"FROM chunks WHERE id IN ({placeholders})", tuple(scores))
+            "SELECT id,path,heading,body,prefix,source_class,status,updated,authority,start_line "
+            f"FROM chunks LEFT JOIN chunk_locations USING(id) WHERE id IN ({placeholders})", tuple(scores))
     for cid, *row in candidates:
         base = scores[cid]
         adjust = row[7] * .00035
         if "current" in query_intent and row[4] in {"current", "project", "people"}: adjust += .005
         if "current" in query_intent and row[4] == "core": adjust += .001
         if "current" in query_intent and row[4] == "historical": adjust -= .008
-        if "historical" in query_intent and row[4] == "historical": adjust += .006
+        if "historical" in query_intent and (row[4] == "historical" or row[5] in {"completed", "archived"}):
+            adjust += .006
+        # A list of links can match an ID exactly while omitting the fact that
+        # the surrounding note explains. Prefer its substantive passage.
+        if row[1].casefold() in {"sources", "references"} and "[[" in row[2]:
+            adjust -= .004
         if "procedure" in query_intent and row[4] == "core": adjust += .008
         ranked.append((base + adjust, cid, row))
     ranked.sort(reverse=True)
@@ -463,4 +509,8 @@ def _retrieve(con, vault, query, mode, folder, refresh_status, refresh_stats, ol
         result.setdefault("warnings", []).append(
             "Index refresh did not complete. Cached results may omit new or changed notes "
             "or retain removed notes; verify source files before making current-state claims.")
+    for item in attach_callouts(con, manifest, query, EVIDENCE_STOPWORDS):
+        links = ", ".join(item["source_paths"]) or item["page"]
+        result.setdefault("warnings", []).append(
+            f"Open {item['kind']}: {item['claim']} Sources: {links}. Recorded at {item['page']} line {item['line']}.")
     return result

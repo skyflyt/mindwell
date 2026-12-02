@@ -3,17 +3,159 @@
     {
       "id": "project-owner",
       "q": "Who owns the current observability migration?",
-      "expected_sources": ["wiki/projects/observability-migration.md"]
+      "expected_sources": [
+        "wiki/projects/observability-migration.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Jordan Lee"
+      ]
     },
     {
       "id": "historical-decision",
       "q": "Which completed project replaced the legacy alerting service?",
-      "expected_sources": ["wiki/projects/legacy-alerting-replacement.md"]
+      "expected_sources": [
+        "wiki/projects/legacy-alerting-replacement.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Project 120"
+      ]
     },
     {
       "id": "procedure",
       "q": "What must happen after a daily note is created?",
-      "expected_sources": ["AGENT.md"]
+      "expected_sources": [
+        "AGENT.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "weekly register"
+      ]
+    },
+    {
+      "id": "id-120",
+      "q": "Project 120",
+      "expected_sources": [
+        "wiki/projects/legacy-alerting-replacement.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Northstar Labs"
+      ]
+    },
+    {
+      "id": "replaced-tool",
+      "q": "What replaced Starwatch?",
+      "expected_sources": [
+        "wiki/projects/observability-migration.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Beacon"
+      ]
+    },
+    {
+      "id": "current-cutoff",
+      "q": "What is the current Causeway ferry cutoff?",
+      "expected_sources": [
+        "wiki/now.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "17:40"
+      ]
+    },
+    {
+      "id": "former-cutoff",
+      "q": "What was the retired Causeway ferry cutoff?",
+      "expected_sources": [
+        "archive/causeway.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "16:10"
+      ]
+    },
+    {
+      "id": "inspection",
+      "q": "Who signs the inspection ledger?",
+      "expected_sources": [
+        "wiki/now.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "duty dispatcher"
+      ]
+    },
+    {
+      "id": "renamed-check",
+      "q": "Which inspection replaced the departure check?",
+      "expected_sources": [
+        "wiki/now.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "seal inspection"
+      ]
+    },
+    {
+      "id": "permit-east",
+      "q": "AX-920",
+      "expected_sources": [
+        "sheds/a_b/ledger.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Bay Four"
+      ],
+      "folder": "sheds/a_b"
+    },
+    {
+      "id": "permit-west",
+      "q": "AX-920",
+      "expected_sources": [
+        "sheds/axb/ledger.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Bay Nine"
+      ],
+      "folder": "sheds/axb"
+    },
+    {
+      "id": "pickup",
+      "q": "When does the pickup window close?",
+      "expected_sources": [
+        "sheds/a_b/ledger.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "noon"
+      ],
+      "folder": "sheds/a_b"
+    },
+    {
+      "id": "boundary",
+      "q": "blue kiln",
+      "expected_sources": [],
+      "folder": "sheds/absent"
+    },
+    {
+      "id": "no-evidence",
+      "q": "xylophorite",
+      "expected_sources": []
+    },
+    {
+      "id": "project-vs-digest",
+      "q": "Which migration goes from Starwatch to Beacon?",
+      "expected_sources": [
+        "wiki/projects/observability-migration.md"
+      ],
+      "max_rank": 1,
+      "required_evidence": [
+        "Jordan Lee"
+      ]
     }
   ]
 }

@@ -284,7 +284,7 @@ def _backup_vault(vault: Path, relative_paths: list[str]) -> Path | None:
     # Reserve a distinct directory even if upgrade/restore share a timestamp.
     # Never overwrite an existing backup, including the one being restored.
     for sequence in range(1000000):
-        name = stamp if sequence == 0 else f"{stamp}-{sequence:06d}"
+        name = f"{stamp}-v2-{sequence:06d}"
         destination_root = root / name
         try:
             destination_root.mkdir()
@@ -295,11 +295,16 @@ def _backup_vault(vault: Path, relative_paths: list[str]) -> Path | None:
         raise RuntimeError('Could not reserve a unique backup directory')
     incomplete = destination_root / '.incomplete'
     incomplete.touch()
-    for rel in existing:
+    hashes = {}
+    for rel in dict.fromkeys(existing):
         source = vault / rel
         dest = destination_root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(dest, source.read_bytes())
+        data = source.read_bytes()
+        atomic_write_bytes(dest, data)
+        hashes[rel] = hashlib.sha256(data).hexdigest()
+    atomic_write_text(destination_root / ".manifest.json",
+                      json.dumps({"version": 2, "sha256": hashes}, sort_keys=True) + "\n")
     incomplete.unlink()
     return destination_root
 
@@ -483,7 +488,7 @@ def upgrade_vault(vault: Path, agent_name: str | None = None,
     }
 
 
-_BACKUP_STAMP_RE = re.compile(r"^\d{8}T\d{6}Z(?:-\d{6})?$")
+_BACKUP_STAMP_RE = re.compile(r"^\d{8}T\d{6}Z(?:-(?:v2-)?\d{6})?$")
 
 
 def list_backups(vault: Path) -> list[dict]:
@@ -494,18 +499,21 @@ def list_backups(vault: Path) -> list[dict]:
     root = backup_root(vault)
     entries = []
     for candidate in sorted(root.iterdir(), reverse=True):
-        if not candidate.is_dir() or not _BACKUP_STAMP_RE.match(candidate.name) or (candidate / '.incomplete').exists():
+        if (not candidate.is_dir() or candidate.resolve().parent != root.resolve()
+                or not _BACKUP_STAMP_RE.fullmatch(candidate.name) or (candidate / '.incomplete').exists()):
             continue
+        versioned = "-v2-" in candidate.name
         files = sorted(p.relative_to(candidate).as_posix()
-                       for p in candidate.rglob("*") if p.is_file())
-        if not files:
+                       for p in candidate.rglob("*") if p.is_file()
+                       and not (versioned and p == candidate / ".manifest.json"))
+        if not files and not versioned:
             continue
         stamp = candidate.name
         created = (f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}T"
                    f"{stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}Z")
         entries.append({"stamp": stamp, "created": created,
                         "path": str(candidate), "file_count": len(files),
-                        "files": files})
+                        "files": files, "integrity": "manifest" if versioned else "legacy_unverified"})
     return entries
 
 
@@ -531,15 +539,33 @@ def restore_backup(vault: Path, stamp: str | None = None,
                                "to list the available stamps.",
                     "available": [b["stamp"] for b in backups]}
 
-    backup_dir = Path(chosen["path"])
+    backup_dir = Path(chosen["path"]).resolve()
     would_restore, unchanged = [], []
-    for rel in chosen["files"]:
-        saved = (backup_dir / rel).read_bytes()
-        target = vault / rel
-        if target.exists() and target.read_bytes() == saved:
-            unchanged.append(rel)
-        else:
-            would_restore.append(rel)
+    payloads = {}
+    try:
+        verified = chosen["integrity"] == "manifest"
+        if verified:
+            manifest_path = backup_dir / ".manifest.json"
+            if manifest_path.resolve().parent != backup_dir:
+                raise ValueError("Manifest points outside backup")
+            manifest = json.loads(manifest_path.read_bytes())
+            hashes = manifest["sha256"]
+            if manifest["version"] != 2 or not isinstance(hashes, dict) or set(hashes) != set(chosen["files"]):
+                raise ValueError("Backup file list does not match its manifest")
+        for rel in chosen["files"]:
+            source, target = backup_dir / rel, vault / rel
+            if not source.resolve().is_relative_to(backup_dir) or not target.resolve().is_relative_to(vault):
+                raise ValueError(f"Path outside restore roots: {rel}")
+            saved = source.read_bytes()
+            if verified and hashlib.sha256(saved).hexdigest() != hashes[rel]:
+                raise ValueError(f"Checksum mismatch: {rel}")
+            if target.exists() and target.read_bytes() == saved:
+                unchanged.append(rel)
+            else:
+                would_restore.append(rel)
+                payloads[rel] = saved
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        return {"ok": False, "applied": False, "error": "backup_preflight_failed", "message": str(exc)}
 
     result = {
         "ok": True,
@@ -547,6 +573,7 @@ def restore_backup(vault: Path, stamp: str | None = None,
         "backup": {"stamp": chosen["stamp"], "created": chosen["created"],
                    "path": chosen["path"]},
         "applied": False,
+        "integrity": "verified" if verified else "legacy_unverified",
         "restored": [],
         "would_restore": would_restore,
         "unchanged": unchanged,
@@ -563,7 +590,7 @@ def restore_backup(vault: Path, stamp: str | None = None,
     for rel in would_restore:
         target = vault / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(target, (backup_dir / rel).read_bytes())
+        atomic_write_bytes(target, payloads[rel])
     result["applied"] = True
     result["restored"] = would_restore
     result["would_restore"] = []

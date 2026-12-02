@@ -9,6 +9,38 @@ from mindwell.fsio import atomic_write_bytes
 
 
 class BackupIntegrityTests(unittest.TestCase):
+    def test_preflight_detects_modified_missing_or_unlisted_files_before_writing(self):
+        for fault in ("modify", "remove", "extra", "manifest", "valid", "legacy"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                vault = Path(tmp) / "vault"
+                vault.mkdir()
+                with patch.dict(os.environ, {"MINDWELL_BACKUPS": str(Path(tmp) / "backups")}):
+                    for name in ("a", "b"):
+                        (vault / name).write_bytes(b"\x00\xff\r\n")
+                    backup = scaffold._backup_vault(vault, ["a", "b"])
+                    for name in ("a", "b"):
+                        (vault / name).write_bytes(b"user edit")
+                    if fault == "modify":
+                        (backup / "b").write_bytes(b"bad")
+                    elif fault == "remove":
+                        (backup / "b").unlink()
+                    elif fault == "extra":
+                        (backup / "c").touch()
+                    elif fault in ("manifest", "legacy"):
+                        (backup / ".manifest.json").unlink()
+                        if fault == "legacy":
+                            backup.rename(backup.with_name("20200101T000000Z"))
+                    result = scaffold.restore_backup(vault, apply=True)
+                    valid = fault in ("valid", "legacy")
+                    self.assertEqual(valid, result["applied"])
+                    if valid:
+                        self.assertEqual("verified" if fault == "valid" else "legacy_unverified", result["integrity"])
+                    else:
+                        self.assertEqual("backup_preflight_failed", result["error"])
+                        self.assertEqual(1, len(scaffold.list_backups(vault)))
+                    for name in ("a", "b"):
+                        self.assertEqual(b"\x00\xff\r\n" if valid else b"user edit", (vault / name).read_bytes())
+
     def test_restore_in_same_second_preserves_both_backup_generations(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'MINDWELL_CACHE': str(Path(tmp) / 'cache')}):
             vault = Path(tmp) / 'vault'
