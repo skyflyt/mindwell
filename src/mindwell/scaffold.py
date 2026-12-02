@@ -539,7 +539,7 @@ def restore_backup(vault: Path, stamp: str | None = None,
                                "to list the available stamps.",
                     "available": [b["stamp"] for b in backups]}
 
-    backup_dir = Path(chosen["path"])
+    backup_dir = Path(chosen["path"]).resolve()
     would_restore, unchanged = [], []
     payloads = {}
     try:
