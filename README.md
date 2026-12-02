@@ -386,6 +386,18 @@ plan. Products without a scheduler can run the same prompts by hand.
 
 ## Retrieval
 
+Each result includes the text of its displayed excerpts and their one-based source
+line ranges. Separated passages retain separate ranges. Run a normal refresh to
+populate line information for an older index.
+
+An open `[!contradiction]` or `[!gap]` on a wiki page can name source notes in
+its `sources` field with vault-relative wikilinks. When the query and its
+returned evidence match that claim, the result includes the callout, its origin
+line and the linked sources. Mark it resolved and the next refresh clears it.
+
+Ordinary refreshes check file metadata before opening a note. To audit content
+after a file-system restore or sync, run `mindwell index PATH --verify-content`.
+
 Mindwell refreshes the local index before each search. New and edited notes appear in
 results without a separate maintenance command.
 

@@ -89,6 +89,27 @@ class RetrievalWorkflowTests(unittest.TestCase):
         self.assertIn("moved.md", indexed)
         self.assertFalse({"records/n1.md", "records/n2.md"} & indexed)
 
+    def test_open_conflict_is_scoped_to_claim_and_disappears_on_resolution(self):
+        self.note("notes/wharf.md", "The harbor ferry cutoff is noon. Uniform jackets are blue.")
+        self.note("notes/pier.md", "The harbor ferry cutoff is dusk.")
+        record = self.note("wiki/decisions.md", "> [!contradiction] Ferry cutoff\n"
+                           "> claim: The harbor ferry cutoff is disputed.\n"
+                           "> sources: [[notes/wharf|Wharf]]; [[notes/pier.md#Schedule]]\n> status: open\n")
+        answer = engine.retrieve(self.vault, "harbor ferry cutoff", folder="notes")
+        self.assertEqual(1, len(answer["warnings"]))
+        for row in answer["results"]:
+            issue, = row["uncertainties"]
+            self.assertEqual(["notes/wharf.md", "notes/pier.md"], issue["source_paths"])
+            self.assertEqual(("wiki/decisions.md", 1), (issue["page"], issue["line"]))
+        self.assertNotIn("warnings", engine.retrieve(self.vault, "uniform jackets", folder="notes"))
+        original = record.read_text()
+        record.write_text(original.replace("status: open", "status: resolved"))
+        self.assertNotIn("warnings", engine.retrieve(self.vault, "harbor ferry cutoff"))
+        record.write_text(original)
+        engine.build(self.vault)
+        record.unlink()
+        self.assertNotIn("warnings", engine.retrieve(self.vault, "harbor ferry cutoff"))
+
     def test_chunks_bound_overlap_and_preserve_section_evidence(self):
         path = self.vault / "example.md"
         settings = dict(DEFAULT_CONFIG, chunk_target_chars=20, chunk_max_chars=25, chunk_overlap_chars=5)

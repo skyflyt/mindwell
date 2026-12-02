@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from .config import DEFAULT_CONFIG, index_path, load_config
 from .fsio import file_signature, io_path
+from .uncertainty import attach_callouts, index_callouts
 from .guidance import ollama_unreachable_guidance
 
 
@@ -63,6 +64,9 @@ def connect(vault: Path) -> sqlite3.Connection:
         source_class TEXT,status TEXT,updated TEXT,authority INTEGER,dim INTEGER,vec BLOB)""")
     con.execute("CREATE INDEX IF NOT EXISTS chunk_path ON chunks(path)")
     con.execute("CREATE TABLE IF NOT EXISTS chunk_locations(id TEXT PRIMARY KEY, start_line INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS open_callouts(origin TEXT, line INTEGER, target TEXT, payload TEXT, "
+                "PRIMARY KEY(origin,line,target))")
+    con.execute("CREATE INDEX IF NOT EXISTS callout_target ON open_callouts(target)")
     con.execute("CREATE TRIGGER IF NOT EXISTS remove_chunk_location AFTER DELETE ON chunks "
                 "BEGIN DELETE FROM chunk_locations WHERE id=old.id; END")
     con.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
@@ -193,7 +197,7 @@ def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> d
                        else f"ollama:{config['embedding_model']}")
         # Old caches must be re-chunked once. Future setting changes likewise
         # invalidate unchanged text without requiring a manual rebuild.
-        layout = json.dumps([3, config["chunk_target_chars"], config["chunk_max_chars"],
+        layout = json.dumps([4, config["chunk_target_chars"], config["chunk_max_chars"],
                              config["chunk_overlap_chars"]])
         # Publish a complete scan in one transaction. WAL readers can continue
         # to use the previous snapshot if a read or embedding batch fails.
@@ -206,6 +210,7 @@ def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> d
             rebuild = True
             con.execute("INSERT OR REPLACE INTO index_settings VALUES ('chunk_layout', ?)", (layout,))
         if rebuild:
+            con.execute("DELETE FROM open_callouts")
             con.execute("DELETE FROM fts"); con.execute("DELETE FROM chunks"); con.execute("DELETE FROM meta")
         known = {p: (sha, model, sig) for p, sha, model, sig in con.execute("SELECT path,sha256,model,signature FROM meta")}
         seen, changed, chunk_count = set(), 0, 0
@@ -229,6 +234,7 @@ def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> d
                             "AND (source_class!=? OR authority!=?)",
                             (source_class, authority, rel, source_class, authority))
                 continue
+            index_callouts(con, rel, text)
             meta, _ = frontmatter(text)
             note_chunks = chunks_for(vault, path, text, config)
             vectors = [None] * len(note_chunks)
@@ -258,6 +264,7 @@ def build(vault: Path, rebuild: bool = False, verify_content: bool = False) -> d
             changed += 1
             chunk_count += len(note_chunks)
         for rel in set(known) - seen:
+            con.execute("DELETE FROM open_callouts WHERE origin=?", (rel,))
             con.execute("DELETE FROM fts WHERE path=?", (rel,)); con.execute("DELETE FROM chunks WHERE path=?", (rel,)); con.execute("DELETE FROM meta WHERE path=?", (rel,))
         con.commit()
         result = {"files": con.execute("SELECT count(*) FROM meta").fetchone()[0],
@@ -502,4 +509,8 @@ def _retrieve(con, vault, query, mode, folder, refresh_status, refresh_stats, ol
         result.setdefault("warnings", []).append(
             "Index refresh did not complete. Cached results may omit new or changed notes "
             "or retain removed notes; verify source files before making current-state claims.")
+    for item in attach_callouts(con, manifest, query, EVIDENCE_STOPWORDS):
+        links = ", ".join(item["source_paths"]) or item["page"]
+        result.setdefault("warnings", []).append(
+            f"Open {item['kind']}: {item['claim']} Sources: {links}. Recorded at {item['page']} line {item['line']}.")
     return result
