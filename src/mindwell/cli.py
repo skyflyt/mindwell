@@ -29,7 +29,8 @@ def main() -> int:
     restore = commands.add_parser("restore", help="restore vault files from a pre-upgrade backup (preview unless --yes)"); restore.add_argument("vault", type=Path); restore.add_argument("--backup", help="backup stamp to restore from (default: most recent)"); restore.add_argument("--yes", action="store_true", help="actually write; without it this is a preview")
     index = commands.add_parser("index"); index.add_argument("vault", type=Path); index.add_argument("--rebuild", action="store_true")
     query = commands.add_parser("retrieve"); query.add_argument("vault", type=Path); query.add_argument("query"); query.add_argument("--mode", choices=("quick", "standard", "deep"), default="standard"); query.add_argument("--explain", action="store_true"); query.add_argument("--no-refresh", action="store_true")
-    bench = commands.add_parser("benchmark"); bench.add_argument("vault", type=Path); bench.add_argument("questions", type=Path); bench.add_argument("--mode", default="standard")
+    query.add_argument("--folder", help="limit candidate sources to this vault-relative folder")
+    bench = commands.add_parser("benchmark"); bench.add_argument("vault", type=Path); bench.add_argument("questions", type=Path); bench.add_argument("--mode", choices=("quick", "standard", "deep"), default="standard")
     contradictions = commands.add_parser("contradictions"); contradictions.add_argument("vault", type=Path)
     doctor = commands.add_parser("doctor"); doctor.add_argument("vault", type=Path)
     configure = commands.add_parser("configure"); configure.add_argument("vault", type=Path); configure.add_argument("--provider", choices=("lexical", "ollama"), required=True)
@@ -79,7 +80,7 @@ def main() -> int:
             }, indent=2))
             return 1
     elif args.command == "retrieve":
-        result = retrieve(args.vault, args.query, args.mode, not args.no_refresh)
+        result = retrieve(args.vault, args.query, args.mode, not args.no_refresh, args.folder)
         if args.explain:
             output = result
         else:

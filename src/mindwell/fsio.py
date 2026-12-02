@@ -22,6 +22,18 @@ import tempfile
 from pathlib import Path
 
 
+def io_path(path: Path) -> Path:
+    """Access long Windows filenames without changing the path shown to readers."""
+    if os.name != "nt":
+        return path
+    name = os.path.abspath(path)
+    if name.startswith("\\\\?\\") or len(name.encode("utf-16-le", "surrogatepass")) < 248 * 2:
+        return path
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)
+
+
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
     """Write ``text`` to ``path`` so the file is never observable half-written.
 

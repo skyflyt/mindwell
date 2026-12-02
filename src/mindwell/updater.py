@@ -145,6 +145,9 @@ def run_vault_upgrade(vault: Path, dry_run: bool) -> dict:
     except ValueError:
         payload = {"ok": False, "error": "upgrade_output_unreadable",
                    "message": (result.stderr or result.stdout).strip()[-600:]}
+    if result.returncode:
+        payload["ok"] = False
+        payload["exit_code"] = result.returncode
     return payload
 
 

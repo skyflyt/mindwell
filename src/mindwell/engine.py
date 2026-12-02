@@ -3,13 +3,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
+import stat
 import urllib.request
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .config import DEFAULT_CONFIG, index_path, load_config
+from .fsio import io_path
 from .guidance import ollama_unreachable_guidance
 
 
@@ -99,7 +103,7 @@ def classify(path: str, meta: dict, config: dict | None = None) -> tuple[str, in
 
 
 def chunks_for(vault: Path, path: Path, text: str, config: dict) -> list[Chunk]:
-    meta, body = frontmatter(text)
+    _, body = frontmatter(text)
     rel = path.relative_to(vault).as_posix()
     title_match = re.search(r"^#\s+(.+)$", body, re.M)
     title = title_match.group(1) if title_match else path.stem
@@ -107,35 +111,36 @@ def chunks_for(vault: Path, path: Path, text: str, config: dict) -> list[Chunk]:
                                 config["chunk_max_chars"],
                                 config["chunk_overlap_chars"])
     parts = [part.strip() for part in re.split(r"\n\s*\n", body) if part.strip()]
-    result, current, size, heading = [], [], 0, title
-    def emit():
-        nonlocal current, size, heading
-        if not current:
-            return
-        combined = "\n\n".join(current)
-        ordinal = len(result)
-        prefix = f"Vault note: {rel}. Title: {title}. Section: {heading}."
-        cid = hashlib.sha256(f"{rel}\0{ordinal}\0{combined}".encode()).hexdigest()[:24]
-        result.append(Chunk(cid, rel, ordinal, heading, combined, prefix))
-        tail = combined[-overlap:] if overlap else ""
-        current, size = ([tail] if tail else []), len(tail)
+    if not (0 <= overlap < maximum and 0 < target <= maximum):
+        raise ValueError("chunk sizes require 0 <= overlap < maximum and 0 < target <= maximum")
+    result = []
+    sections = []
+    heading, paragraphs = title, []
     for part in parts:
         match = re.match(r"^#{1,6}\s+(.+)", part)
         if match:
-            heading = match.group(1).strip()
-        while len(part) > maximum:
-            piece, part = part[:maximum], part[maximum - overlap:]
-            if current:
-                emit()
-            current, size = [piece], len(piece)
-            emit()
-        if current and size + len(part) + 2 > maximum:
-            emit()
-        current.append(part)
-        size += len(part) + 2
-        if size >= target:
-            emit()
-    emit()
+            if paragraphs:
+                sections.append((heading, paragraphs))
+            heading, paragraphs = match.group(1).strip(), []
+        paragraphs.append(part)
+    sections.append((heading, paragraphs))
+    for heading, paragraphs in sections:
+        section = "\n\n".join(paragraphs)
+        start = 0
+        while start < len(section):
+            end = min(start + maximum, len(section))
+            if end < len(section):
+                boundary = section.find("\n\n", start + max(target, overlap + 1), end)
+                if boundary != -1:
+                    end = boundary
+            combined = section[start:end]
+            ordinal = len(result)
+            prefix = f"Vault note: {rel}. Title: {title}. Section: {heading}."
+            cid = hashlib.sha256(f"{rel}\0{ordinal}\0{combined}".encode()).hexdigest()[:24]
+            result.append(Chunk(cid, rel, ordinal, heading, combined, prefix))
+            if end == len(section):
+                break
+            start = end - overlap
     return result
 
 
@@ -153,10 +158,31 @@ def embed(config: dict, texts: list[str]):
         headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
-            return [np.asarray(item, dtype=np.float32)
-                    for item in json.loads(response.read())["embeddings"]]
+            vectors = [np.asarray(item, dtype=np.float32)
+                       for item in json.loads(response.read())["embeddings"]]
     except OSError as exc:
         raise OllamaUnavailable(url, str(exc)) from exc
+    if len(vectors) != len(texts) or any(v.ndim != 1 or not v.size for v in vectors):
+        raise OllamaUnavailable(url, "incomplete embedding batch")
+    return vectors
+
+
+def note_paths(vault: Path, excluded: set[str]):
+    pending = [vault]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(io_path(directory)) as entries:
+            for entry in entries:
+                if entry.name in excluded or entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if os.name == "nt":
+                        tag = entry.stat(follow_symlinks=False).st_reparse_tag
+                        if tag == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                            continue
+                    pending.append(directory / entry.name)
+                elif os.path.normcase(entry.name).endswith(".md") and entry.is_file(follow_symlinks=False):
+                    yield directory / entry.name
 
 
 def build(vault: Path, rebuild: bool = False) -> dict:
@@ -164,16 +190,26 @@ def build(vault: Path, rebuild: bool = False) -> dict:
     try:
         index_model = ("lexical" if config["retrieval_provider"] == "lexical"
                        else f"ollama:{config['embedding_model']}")
+        # Old caches must be re-chunked once. Future setting changes likewise
+        # invalidate unchanged text without requiring a manual rebuild.
+        layout = json.dumps([2, config["chunk_target_chars"], config["chunk_max_chars"],
+                             config["chunk_overlap_chars"]])
+        # Publish a complete scan in one transaction. WAL readers can continue
+        # to use the previous snapshot if a read or embedding batch fails.
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("CREATE TABLE IF NOT EXISTS index_settings(name TEXT PRIMARY KEY, value TEXT)")
+        previous = con.execute("SELECT value FROM index_settings WHERE name='chunk_layout'").fetchone()
+        if previous != (layout,):
+            rebuild = True
+            con.execute("INSERT OR REPLACE INTO index_settings VALUES ('chunk_layout', ?)", (layout,))
         if rebuild:
             con.execute("DELETE FROM fts"); con.execute("DELETE FROM chunks"); con.execute("DELETE FROM meta")
         known = {p: (sha, model) for p, sha, model in con.execute("SELECT path,sha256,model FROM meta")}
         seen, changed, chunk_count = set(), 0, 0
-        for path in vault.rglob("*.md"):
+        for path in note_paths(vault, set(config["exclude_dirs"])):
             rel = path.relative_to(vault).as_posix()
-            if any(part in config["exclude_dirs"] for part in path.parts):
-                continue
             seen.add(rel)
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = io_path(path).read_text(encoding="utf-8", errors="replace")
             digest = hashlib.sha256(text.encode()).hexdigest()
             meta, _ = frontmatter(text)
             source_class, authority = classify(rel, meta, config)
@@ -188,8 +224,11 @@ def build(vault: Path, rebuild: bool = False) -> dict:
             if config["retrieval_provider"] == "ollama":
                 vectors = []
                 for start in range(0, len(note_chunks), 16):
-                    vectors.extend(embed(config, [c.text for c in note_chunks[start:start + 16]]))
-            con.execute("DELETE FROM fts WHERE path=?", (rel,)); con.execute("DELETE FROM chunks WHERE path=?", (rel,))
+                    batch = note_chunks[start:start + 16]
+                    vectors.extend(embed(config, [c.text for c in batch]))
+            if rel in known:
+                con.execute("DELETE FROM fts WHERE path=?", (rel,))
+                con.execute("DELETE FROM chunks WHERE path=?", (rel,))
             for chunk, vector in zip(note_chunks, vectors):
                 if vector is not None:
                     import numpy as np
@@ -203,7 +242,8 @@ def build(vault: Path, rebuild: bool = False) -> dict:
                              dim, blob))
                 con.execute("INSERT INTO fts VALUES (?,?,?,?)", (chunk.id, rel, chunk.heading, chunk.text))
             con.execute("INSERT OR REPLACE INTO meta VALUES (?,?,?)", (rel, digest, index_model))
-            con.commit(); changed += 1; chunk_count += len(note_chunks)
+            changed += 1
+            chunk_count += len(note_chunks)
         for rel in set(known) - seen:
             con.execute("DELETE FROM fts WHERE path=?", (rel,)); con.execute("DELETE FROM chunks WHERE path=?", (rel,)); con.execute("DELETE FROM meta WHERE path=?", (rel,))
         con.commit()
@@ -322,11 +362,12 @@ def assemble_context(selected: list[tuple], query: str, budget_chars: int) -> tu
 
 
 def retrieve(vault: Path, query: str, mode: str = "standard",
-             refresh: bool = True) -> dict:
+             refresh: bool = True, folder: str | None = None) -> dict:
     # Keep ordinary searches current. The incremental build hashes each note, so
     # unchanged vaults are inexpensive while new and edited notes are available
     # immediately without asking the user to remember a separate index command.
     ollama_error = None
+    busy = False
     refresh_status = "complete" if refresh else "skipped"
     try:
         refresh_stats = build(vault) if refresh else None
@@ -336,15 +377,41 @@ def retrieve(vault: Path, query: str, mode: str = "standard",
         refresh_stats = None
         refresh_status = "incomplete"
         ollama_error = exc
-    config, con = load_config(vault), connect(vault)
+    except sqlite3.OperationalError as exc:
+        if str(exc) not in {"database is locked", "database table is locked"}:
+            raise
+        refresh_stats = None
+        refresh_status = "incomplete"
+        busy = True
+    with closing(connect(vault)) as con:
+        con.execute("BEGIN")
+        result = _retrieve(con, vault, query, mode, folder, refresh_status, refresh_stats, ollama_error)
+    if busy:
+        result["warnings"].append("Another writer held the index lock during refresh.")
+    return result
+
+
+def _retrieve(con, vault, query, mode, folder, refresh_status, refresh_stats, ollama_error):
+    config = load_config(vault)
     cfg = config["context_modes"][mode]
-    words = [w for w in re.findall(r"[A-Za-z0-9_.-]{3,}", query)][:12]
-    expression = " OR ".join(f'"{w}"' for w in words)
-    lexical = [r[0] for r in con.execute("SELECT id FROM fts WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT 100", (expression,))]
+    tokens = re.findall(r"[^\W_]+(?:[_.-][^\W_]+)*", query)
+    words = [word for word in tokens if len(word) >= 3] or tokens
+    expression = " OR ".join(f'"{w}"' for w in words[:12])
+    prefix = (folder or "").replace("\\", "/").strip("/")
+    path_filter = " AND substr(path, 1, length(?)) = ?" if prefix else ""
+    params = (prefix + "/", prefix + "/") if prefix else ()
+    lexical = []
+    if expression:
+        lexical = [row[0] for row in con.execute(
+            "SELECT id FROM fts WHERE fts MATCH ?" + path_filter + " ORDER BY bm25(fts) LIMIT 100",
+            (expression, *params))]
     rankings = [lexical]
     if config["retrieval_provider"] == "ollama" and ollama_error is None:
         import numpy as np
-        rows = con.execute("SELECT id,vec FROM chunks WHERE vec IS NOT NULL").fetchall()
+        model = f"ollama:{config['embedding_model']}"
+        rows = con.execute(
+            "SELECT id,vec FROM chunks JOIN meta USING(path) WHERE vec IS NOT NULL AND model=?" + path_filter,
+            (model, *params)).fetchall()
         if rows:
             try:
                 q = embed(config, ["Instruct: retrieve relevant notes\nQuery: " + query])[0]
@@ -356,8 +423,14 @@ def retrieve(vault: Path, query: str, mode: str = "standard",
                 rankings.append([rows[i][0] for i in np.argsort(-(matrix @ q))[:100]])
     scores, query_intent = rrf(rankings), intent(query)
     ranked = []
-    for cid, base in scores.items():
-        row = con.execute("SELECT path,heading,body,prefix,source_class,status,updated,authority FROM chunks WHERE id=?", (cid,)).fetchone()
+    placeholders = ",".join("?" for _ in scores)
+    candidates = ()
+    if scores:
+        candidates = con.execute(
+            "SELECT id,path,heading,body,prefix,source_class,status,updated,authority "
+            f"FROM chunks WHERE id IN ({placeholders})", tuple(scores))
+    for cid, *row in candidates:
+        base = scores[cid]
         adjust = row[7] * .00035
         if "current" in query_intent and row[4] in {"current", "project", "people"}: adjust += .005
         if "current" in query_intent and row[4] == "core": adjust += .001
@@ -390,5 +463,4 @@ def retrieve(vault: Path, query: str, mode: str = "standard",
         result.setdefault("warnings", []).append(
             "Index refresh did not complete. Cached results may omit new or changed notes "
             "or retain removed notes; verify source files before making current-state claims.")
-    con.close()
     return result
